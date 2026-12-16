@@ -276,11 +276,12 @@ def fetch_all_items(
     return list(unique.values()), failed_sources
 
 
-def format_telegram_message(item: dict) -> str:
-    """Format a BPSC notice dictionary into an HTML-safe Telegram message."""
-    title = html.escape(item["title"])
-    if len(title) > 1500:
-        title = title[:1497] + "..."
+def format_telegram_message(item: dict, max_title_len: int = 1500) -> str:
+    """Format a BPSC notice dictionary into an HTML-safe Telegram message or caption."""
+    raw_title = item["title"]
+    if len(raw_title) > max_title_len:
+        raw_title = raw_title[: max_title_len - 3] + "..."
+    title = html.escape(raw_title)
     category = html.escape(item.get("category") or "BPSC নোটিশ")
     published = html.escape(item.get("published") or "পেজে উল্লেখ নেই")
 
@@ -308,32 +309,72 @@ def format_telegram_message(item: dict) -> str:
     return "\n".join(lines)
 
 
-def send_telegram(session: requests.Session, text: str, token: str, chat_id: str) -> None:
-    """Send an HTML message via the Telegram Bot API, handling 429 rate limits."""
-    endpoint = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False,
-    }
-
-    for attempt in range(2):
+def _post_telegram(session: requests.Session, method: str, payload: dict, token: str) -> dict:
+    """Call a Telegram Bot API POST method with 429 rate-limit retry handling."""
+    endpoint = f"https://api.telegram.org/bot{token}/{method}"
+    for attempt in range(4):
         response = session.post(endpoint, json=payload, timeout=REQUEST_TIMEOUT)
-        if response.status_code == 429 and attempt == 0:
+        if response.status_code == 429 and attempt < 3:
             retry_after = 5
             try:
                 retry_after = int(response.json().get("parameters", {}).get("retry_after", 5))
             except (ValueError, TypeError):
                 pass
-            time.sleep(min(max(retry_after, 1), 30))
+            time.sleep(min(max(retry_after, 1), 60))
             continue
 
-        response.raise_for_status()
+        if not response.ok:
+            raise requests.HTTPError(
+                f"{response.status_code} {response.reason}: {response.text[:300]}",
+                response=response,
+            )
         result = response.json()
         if not result.get("ok"):
             raise RuntimeError(f"Telegram API error: {result}")
-        return
+        return result
+    raise RuntimeError(f"Telegram API {method} failed after retries")
+
+
+def send_telegram(session: requests.Session, text: str, token: str, chat_id: str) -> None:
+    """Send an HTML text message via the Telegram Bot API."""
+    _post_telegram(
+        session,
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
+        token,
+    )
+
+
+def send_telegram_notice(session: requests.Session, item: dict, token: str, chat_id: str) -> str:
+    """Send a BPSC notice with its attached PDF when possible, falling back to text."""
+    pdf_urls = item.get("pdf_urls") or []
+    if pdf_urls:
+        try:
+            _post_telegram(
+                session,
+                "sendDocument",
+                {
+                    "chat_id": chat_id,
+                    "document": pdf_urls[0],
+                    "caption": format_telegram_message(item, max_title_len=650),
+                    "parse_mode": "HTML",
+                },
+                token,
+            )
+            return "document"
+        except (requests.RequestException, RuntimeError) as exc:
+            print(
+                f"Warning: sendDocument failed for '{item['title'][:50]}' ({exc}); falling back to text alert.",
+                file=sys.stderr,
+            )
+
+    send_telegram(session, format_telegram_message(item), token, chat_id)
+    return "message"
 
 
 def resolve_state_path() -> Path:
@@ -369,6 +410,8 @@ def run_monitor(
     dry_run: bool = False,
     init_baseline: bool = False,
     test_telegram: bool = False,
+    send_existing: bool = False,
+    skip_ids: set[str] | None = None,
 ) -> int:
     """Execute one BPSC notice check cycle or Telegram connectivity test."""
     session = build_session()
@@ -399,11 +442,47 @@ def run_monitor(
     state_file = resolve_state_path()
     current_ids_chrono = [item["id"] for item in reversed(items)]
 
+    if send_existing:
+        excluded = skip_ids or set()
+        to_send = [item for item in items if item["id"] not in excluded]
+        if dry_run:
+            print(f"[DRY RUN] Would backfill {len(to_send)} existing BPSC notices:")
+            for item in reversed(to_send):
+                print(f"  - [{item['category']}] {item['title']} ({item['published']})")
+            return 0
+
+        token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+        if not token or not chat_id:
+            print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variable.", file=sys.stderr)
+            return 1
+
+        existing_ids: list[str] = []
+        if state_file.exists():
+            try:
+                existing_ids = load_known_ids(state_file)
+            except (OSError, json.JSONDecodeError, ValueError):
+                existing_ids = []
+
+        delay = 1.8 if len(to_send) > 5 else SEND_DELAY_SECONDS
+        sent_ids: list[str] = []
+        try:
+            for idx, item in enumerate(reversed(to_send)):
+                if idx > 0:
+                    time.sleep(delay)
+                mode = send_telegram_notice(session, item, token, chat_id)
+                sent_ids.append(item["id"])
+                print(f"[{idx + 1}/{len(to_send)}] Sent ({mode}): {item['title']}")
+        finally:
+            if sent_ids:
+                save_known_ids(state_file, existing_ids + sent_ids)
+        return 0
+
     if init_baseline or not state_file.exists():
         if dry_run:
             print(f"[DRY RUN] Would initialize baseline with {len(items)} existing notices.")
             return 0
-        existing_ids: list[str] = []
+        existing_ids = []
         if state_file.exists():
             try:
                 existing_ids = load_known_ids(state_file)
@@ -442,14 +521,14 @@ def run_monitor(
         print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variable.", file=sys.stderr)
         return 1
 
-    sent_ids: list[str] = []
+    sent_ids = []
     try:
         for idx, item in enumerate(reversed(new_items)):
             if idx > 0:
                 time.sleep(SEND_DELAY_SECONDS)
-            send_telegram(session, format_telegram_message(item), token, chat_id)
+            mode = send_telegram_notice(session, item, token, chat_id)
             sent_ids.append(item["id"])
-            print(f"Alert sent: {item['title']}")
+            print(f"Alert sent ({mode}): {item['title']}")
     finally:
         # Persist any notices already delivered so partial runs never double-send.
         if sent_ids:
@@ -465,8 +544,10 @@ def run_monitor(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse command line flags."""
     parser = argparse.ArgumentParser(description="Monitor BPSC website notices and send Telegram alerts.")
-    parser.add_argument("--dry-run", action="store_true", help="Fetch and print new notices without sending or saving state.")
+    parser.add_argument("--dry-run", action="store_true", help="Fetch and print notices without sending or saving state.")
     parser.add_argument("--init-baseline", action="store_true", help="Record current notices to state without sending alerts.")
+    parser.add_argument("--send-existing", action="store_true", help="Send all currently listed BPSC notices with PDFs.")
+    parser.add_argument("--skip-id", action="append", default=[], help="Notice ID to exclude when using --send-existing.")
     parser.add_argument("--test-telegram", action="store_true", help="Send a test message to verify bot token and chat ID.")
     return parser.parse_args(argv)
 
@@ -480,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=dry_run,
         init_baseline=args.init_baseline,
         test_telegram=args.test_telegram,
+        send_existing=args.send_existing,
+        skip_ids=set(args.skip_id),
     )
 
 

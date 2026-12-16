@@ -135,14 +135,14 @@ def test_baseline_and_incremental_state_preserves_history(tmp_path, monkeypatch)
         resp.raise_for_status = Mock()
         return resp
 
-    sent_payloads = []
+    sent_calls = []
 
     def fake_post(url, json=None, timeout=30):
-        sent_payloads.append(json)
+        sent_calls.append((url.rsplit("/", 1)[-1], json))
         resp = Mock()
         resp.status_code = 200
+        resp.ok = True
         resp.json.return_value = {"ok": True}
-        resp.raise_for_status = Mock()
         return resp
 
     session = Mock()
@@ -152,7 +152,7 @@ def test_baseline_and_incremental_state_preserves_history(tmp_path, monkeypatch)
 
     # First run initializes baseline without sending Telegram alerts.
     assert monitor.run_monitor() == 0
-    assert sent_payloads == []
+    assert sent_calls == []
     saved = json.loads(state_path.read_text(encoding="utf-8"))
     assert len(saved["known_ids"]) == 3
 
@@ -175,10 +175,72 @@ def test_baseline_and_incremental_state_preserves_history(tmp_path, monkeypatch)
     pages[monitor.NOTICE_SOURCE.url] = new_notice_html
 
     assert monitor.run_monitor() == 0
-    assert len(sent_payloads) == 1
-    assert "নতুন বিসিএস বিজ্ঞপ্তি" in sent_payloads[0]["text"]
+    assert len(sent_calls) == 1
+    method, payload = sent_calls[0]
+    assert method == "sendDocument"
+    assert payload["document"] == "https://objectstorage.example.com/new.pdf"
+    assert "নতুন বিসিএস বিজ্ঞপ্তি" in payload["caption"]
 
     # Historical 50th BCS ID must still be retained in state even though it left page 1.
     updated = json.loads(state_path.read_text(encoding="utf-8"))
     assert "bpsc:6b211d3d8f60e276fe556b36" in updated["known_ids"]
     assert "bpsc:aaaaaaaaaaaaaaaaaaaaaaaa" in updated["known_ids"]
+
+
+def test_send_document_falls_back_to_text_message():
+    item = monitor.parse_notices_html(SAMPLE_NOTICES_HTML, monitor.NOTICE_SOURCE)[0]
+    calls = []
+
+    def fake_post(url, json=None, timeout=30):
+        method = url.rsplit("/", 1)[-1]
+        calls.append((method, json))
+        resp = Mock()
+        if method == "sendDocument":
+            resp.status_code = 400
+            resp.ok = False
+            resp.reason = "Bad Request"
+            resp.text = "Bad Request: failed to get HTTP URL content"
+        else:
+            resp.status_code = 200
+            resp.ok = True
+            resp.json.return_value = {"ok": True}
+        return resp
+
+    session = Mock()
+    session.post.side_effect = fake_post
+
+    mode = monitor.send_telegram_notice(session, item, "tok", "12345")
+    assert mode == "message"
+    assert [m for m, _ in calls] == ["sendDocument", "sendMessage"]
+    assert "৫০ তম বিসিএস পরীক্ষার চূড়ান্ত ফলাফল" in calls[1][1]["text"]
+
+
+def test_send_existing_respects_skip_ids(tmp_path, monkeypatch):
+    state_path = tmp_path / "bpsc_state.json"
+    monkeypatch.setenv("STATE_FILE", str(state_path))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setattr(monitor.time, "sleep", lambda _: None)
+
+    sources = [monitor.NOTICE_SOURCE]
+    monkeypatch.setattr(monitor, "get_sources", lambda include_circulars=True: sources)
+
+    session = Mock()
+    get_resp = Mock()
+    get_resp.text = SAMPLE_NOTICES_HTML
+    get_resp.raise_for_status = Mock()
+    session.get.return_value = get_resp
+
+    post_resp = Mock()
+    post_resp.status_code = 200
+    post_resp.ok = True
+    post_resp.json.return_value = {"ok": True}
+    session.post.return_value = post_resp
+    monkeypatch.setattr(monitor, "build_session", lambda: session)
+
+    assert monitor.run_monitor(send_existing=True, skip_ids={"bpsc:6b211d3d8f60e276fe556b36"}) == 0
+    assert session.post.call_count == 0
+
+    assert monitor.run_monitor(send_existing=True) == 0
+    assert session.post.call_count == 1
+
